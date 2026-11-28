@@ -182,6 +182,58 @@ class Xophz_Nook_Phone_REST {
 			'callback'            => array( $this, 'handle_patreon_callback' ),
 			'permission_callback' => '__return_true',
 		) );
+
+		register_rest_route( $namespace, '/nook-phone/age-gate', array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'callback'            => array( $this, 'handle_age_gate_verify' ),
+			'permission_callback' => '__return_true',
+		) );
+	}
+
+	public function handle_age_gate_verify( WP_REST_Request $request ) {
+		if ( class_exists( 'Xophz_Compass_Age_Gate' ) ) {
+			$check = Xophz_Compass_Age_Gate::validate_request( $request );
+			if ( is_wp_error( $check ) ) {
+				return $check;
+			}
+			$token = Xophz_Compass_Age_Gate::issue_verified_token();
+			Xophz_Compass_Age_Gate::set_verified_cookie( 'xophz_nook_age_token', $token );
+			return rest_ensure_response( array( 'success' => true ) );
+		}
+
+		$params = $request->get_json_params();
+		if ( ! is_array( $params ) || empty( $params ) ) {
+			$params = $request->get_params();
+		}
+		$year  = (int) ( $params['birth_year'] ?? $params['birthYear'] ?? 0 );
+		$month = (int) ( $params['birth_month'] ?? $params['birthMonth'] ?? 0 );
+		$now_y = (int) gmdate( 'Y' );
+		$now_m = (int) gmdate( 'n' );
+		$now_d = (int) gmdate( 'j' );
+
+		if ( $year < 1900 || $year > $now_y || $month < 1 || $month > 12 ) {
+			return new WP_Error( 'age_gate_required', 'Please enter your date of birth to continue.', array( 'status' => 400, 'requires_age_gate' => true ) );
+		}
+		$last_day = (int) gmdate( 't', gmmktime( 0, 0, 0, $month, 1, $year ) );
+		$age      = $now_y - $year - ( ( $now_m < $month || ( $now_m === $month && $now_d < $last_day ) ) ? 1 : 0 );
+		if ( $age < 13 ) {
+			return new WP_Error( 'age_gate_ineligible', 'We are unable to complete registration at this time.', array( 'status' => 403, 'ineligible' => true ) );
+		}
+
+		$exp     = time() + 1800;
+		$payload = rtrim( strtr( base64_encode( wp_json_encode( array( 'v' => 1, 'min' => 13, 'exp' => $exp ) ) ), '+/', '-_' ), '=' );
+		$secret  = function_exists( 'wp_salt' ) ? (string) wp_salt( 'auth' ) : 'xophz-nook-age-fallback';
+		$token   = $payload . '.' . hash_hmac( 'sha256', $payload, $secret );
+		if ( ! headers_sent() ) {
+			setcookie( 'xophz_nook_age_token', $token, array(
+				'expires'  => $exp,
+				'path'     => '/',
+				'secure'   => is_ssl(),
+				'httponly' => true,
+				'samesite' => 'Lax',
+			) );
+		}
+		return rest_ensure_response( array( 'success' => true ) );
 	}
 
 	public function get_patreon_auth_url( WP_REST_Request $request ) {
@@ -309,6 +361,30 @@ class Xophz_Nook_Phone_REST {
 		}
 
 		if ( ! $user ) {
+			$age_cookie = isset( $_COOKIE['xophz_nook_age_token'] ) && is_string( $_COOKIE['xophz_nook_age_token'] ) ? trim( $_COOKIE['xophz_nook_age_token'] ) : '';
+			$age_valid  = false;
+			if ( '' !== $age_cookie ) {
+				if ( class_exists( 'Xophz_Compass_Age_Gate' ) ) {
+					$age_valid = Xophz_Compass_Age_Gate::verify_token( $age_cookie );
+				} else {
+					$parts = explode( '.', $age_cookie );
+					if ( 2 === count( $parts ) && '' !== $parts[0] && '' !== $parts[1] ) {
+						$secret   = function_exists( 'wp_salt' ) ? (string) wp_salt( 'auth' ) : 'xophz-nook-age-fallback';
+						$expected = hash_hmac( 'sha256', $parts[0], $secret );
+						if ( hash_equals( $expected, $parts[1] ) ) {
+							$padded  = str_pad( strtr( $parts[0], '-_', '+/' ), strlen( $parts[0] ) % 4 === 0 ? strlen( $parts[0] ) : strlen( $parts[0] ) + 4 - ( strlen( $parts[0] ) % 4 ), '=' );
+							$decoded = json_decode( (string) base64_decode( $padded, true ), true );
+							$age_valid = is_array( $decoded ) && (int) ( $decoded['exp'] ?? 0 ) >= time() && (int) ( $decoded['min'] ?? 0 ) >= 13;
+						}
+					}
+				}
+			}
+
+			if ( ! $age_valid ) {
+				wp_redirect( add_query_arg( 'error', 'age_gate_required', $redirect_url ) );
+				exit;
+			}
+
 			// Create user
 			$password = wp_generate_password( 12, false );
 			$username = sanitize_user( current( explode( '@', $email ) ), true );
@@ -316,6 +392,14 @@ class Xophz_Nook_Phone_REST {
 				$username .= '_' . wp_rand( 1000, 9999 );
 			}
 			$user_id = wp_create_user( $username, $password, $email );
+			if ( ! is_wp_error( $user_id ) ) {
+				if ( class_exists( 'Xophz_Compass_Age_Gate' ) ) {
+					Xophz_Compass_Age_Gate::record_verification( (int) $user_id );
+				} else {
+					update_user_meta( $user_id, '_xophz_age_verified_at', gmdate( 'c' ) );
+					update_user_meta( $user_id, '_xophz_age_verified_min', 13 );
+				}
+			}
 			
 			if ( is_wp_error( $user_id ) ) {
 				wp_redirect( add_query_arg( 'error', 'user_creation_error', $redirect_url ) );
